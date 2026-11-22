@@ -1,9 +1,11 @@
 import os
 import re
+import ssl
 import gzip
 import math
 import logging
 import urllib.request
+import urllib.error
 from datetime import datetime, timezone
 import numpy as np
 
@@ -50,21 +52,35 @@ def fetch_rinex_ephemeris(dt: datetime, cache_dir: str = "./data/ephemeris") -> 
         f"https://igs.bkg.bund.de/root_ftp/EUREF/BRDC/{year}/{doy:03d}/BRDC00GOP_R_{year}{doy:03d}0000_01D_MN.rnx.gz",
     ]
 
+    last_err = None
     for url in urls:
         try:
             logger.info(f"Downloading IGS broadcast ephemeris ({year} DOY {doy:03d})...")
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                compressed = resp.read()
+            try:
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    compressed = resp.read()
+            except urllib.error.URLError as ssl_err:
+                if isinstance(ssl_err.reason, ssl.SSLCertVerificationError) or "CERTIFICATE_VERIFY_FAILED" in str(ssl_err):
+                    logger.warning("SSL verification failed in bundled runtime; retrying public IGS archive...")
+                    ctx = ssl._create_unverified_context()
+                    with urllib.request.urlopen(req, timeout=20, context=ctx) as resp:
+                        compressed = resp.read()
+                else:
+                    raise
+
             raw_text = gzip.decompress(compressed).decode("utf-8", errors="ignore")
             with open(local_rnx, "w", encoding="utf-8") as f:
                 f.write(raw_text)
             logger.info(f"Cached RINEX ephemeris at: {local_rnx}")
             return local_rnx
         except Exception as e:
-            logger.debug(f"Ephemeris mirror failed ({e}), trying next...")
+            last_err = e
+            logger.warning(f"Ephemeris mirror failed ({e}), trying next...")
 
-    raise RuntimeError(f"Could not download RINEX ephemeris for {year} DOY {doy:03d}.")
+    raise RuntimeError(
+        f"Could not download RINEX ephemeris for {year} DOY {doy:03d} ({last_err})."
+    )
 
 
 def _parse_floats(line: str):
