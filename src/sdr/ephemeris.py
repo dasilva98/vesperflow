@@ -36,15 +36,25 @@ def datetime_to_gpstime(dt: datetime):
     return week, tow
 
 
+def _is_valid_rinex_text(raw_text: str) -> bool:
+    return "RINEX VERSION / TYPE" in raw_text[:2000] and "END OF HEADER" in raw_text
+
+
 def fetch_rinex_ephemeris(dt: datetime, cache_dir: str = "./data/ephemeris") -> str:
-    """Downloads daily broadcast ephemeris from BKG IGS archive if not cached."""
+    """Downloads daily broadcast ephemeris from BKG IGS archive with strict TLS and RINEX validation."""
     os.makedirs(cache_dir, exist_ok=True)
     year = dt.year
     doy = dt.timetuple().tm_yday
     local_rnx = os.path.join(cache_dir, f"BRDC_{year}_{doy:03d}.rnx")
 
     if os.path.exists(local_rnx) and os.path.getsize(local_rnx) > 10000:
-        return local_rnx
+        try:
+            with open(local_rnx, "r", encoding="utf-8", errors="ignore") as f:
+                if _is_valid_rinex_text(f.read()):
+                    return local_rnx
+            logger.warning(f"Cached ephemeris '{local_rnx}' is invalid; re-downloading...")
+        except OSError:
+            pass
 
     urls = [
         f"https://igs.bkg.bund.de/root_ftp/IGS/BRDC/{year}/{doy:03d}/BRDC00WRD_R_{year}{doy:03d}0000_01D_MN.rnx.gz",
@@ -52,35 +62,75 @@ def fetch_rinex_ephemeris(dt: datetime, cache_dir: str = "./data/ephemeris") -> 
         f"https://igs.bkg.bund.de/root_ftp/EUREF/BRDC/{year}/{doy:03d}/BRDC00GOP_R_{year}{doy:03d}0000_01D_MN.rnx.gz",
     ]
 
+    ctx = _build_tls_context()
     last_err = None
+    cert_failed = False
+
     for url in urls:
+        tmp_path = f"{local_rnx}.{os.getpid()}.part"
         try:
             logger.info(f"Downloading IGS broadcast ephemeris ({year} DOY {doy:03d})...")
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            try:
-                with urllib.request.urlopen(req, timeout=20) as resp:
-                    compressed = resp.read()
-            except urllib.error.URLError as ssl_err:
-                if isinstance(ssl_err.reason, ssl.SSLCertVerificationError) or "CERTIFICATE_VERIFY_FAILED" in str(ssl_err):
-                    logger.warning("SSL verification failed in bundled runtime; retrying public IGS archive...")
-                    ctx = ssl._create_unverified_context()
-                    with urllib.request.urlopen(req, timeout=20, context=ctx) as resp:
-                        compressed = resp.read()
-                else:
-                    raise
+            req = urllib.request.Request(url, headers={"User-Agent": "VesperFlow"})
+            with urllib.request.urlopen(req, timeout=20, context=ctx) as resp:
+                compressed = resp.read()
 
             raw_text = gzip.decompress(compressed).decode("utf-8", errors="ignore")
-            with open(local_rnx, "w", encoding="utf-8") as f:
+            if not _is_valid_rinex_text(raw_text):
+                raise ValueError("downloaded file is not a RINEX navigation file")
+
+            with open(tmp_path, "w", encoding="utf-8") as f:
                 f.write(raw_text)
+            os.replace(tmp_path, local_rnx)
             logger.info(f"Cached RINEX ephemeris at: {local_rnx}")
             return local_rnx
         except Exception as e:
             last_err = e
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            if _is_cert_error(e):
+                cert_failed = True
             logger.warning(f"Ephemeris mirror failed ({e}), trying next...")
 
-    raise RuntimeError(
-        f"Could not download RINEX ephemeris for {year} DOY {doy:03d} ({last_err})."
+    manual_hint = (
+        f" Download {urls[0]}, decompress it, and save it as '{os.path.abspath(local_rnx)}'."
     )
+    if cert_failed:
+        hint = (
+            " TLS certificate verification failed. This usually means the machine's CA store is"
+            " outdated or a network proxy re-signs HTTPS traffic. Update the OS certificates (or"
+            " ask IT for the proxy's root CA), or do a manual download:" + manual_hint
+        )
+    else:
+        hint = manual_hint
+
+    raise RuntimeError(
+        f"Could not download RINEX ephemeris for {year} DOY {doy:03d} ({last_err}).{hint}"
+    )
+
+
+def _build_tls_context() -> ssl.SSLContext:
+    """
+    Verified TLS context that trusts the OS certificate store AND the Mozilla CA bundle
+    shipped with `certifi`. PyInstaller one-file builds often cannot locate OpenSSL's
+    default CA paths, which is what used to trigger 'SSL verification failed in bundled
+    runtime'. Verification is never disabled: ephemeris errors silently become position
+    errors, so the orbit file must come from the real archive.
+    """
+    ctx = ssl.create_default_context()  # system store (Windows cert store / OpenSSL paths)
+    try:
+        import certifi
+        ctx.load_verify_locations(cafile=certifi.where())
+    except Exception as e:  # certifi missing: fall back to the system store only
+        logger.debug(f"certifi CA bundle not available ({e}); using system store only")
+    return ctx
+
+
+def _is_cert_error(e: Exception) -> bool:
+    reason = getattr(e, "reason", e)
+    return isinstance(reason, ssl.SSLCertVerificationError) or "CERTIFICATE_VERIFY_FAILED" in str(e)
 
 
 def _parse_floats(line: str):

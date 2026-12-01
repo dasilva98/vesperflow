@@ -1,12 +1,136 @@
 import logging
 import os
 import shutil
+import time
 from datetime import timedelta
 
+import numpy as np
 import pandas as pd
 from scipy.io import wavfile
 
 logger = logging.getLogger("vesperflow")
+
+# ---------------------------------------------------------------------------
+# Vectorized CSV formatting helpers
+# ---------------------------------------------------------------------------
+# Every field is rendered into an (N, width) uint8 matrix of ASCII bytes, right-
+# aligned and left-padded with 0x00. Fields and separators are stacked side by
+# side, the matrix is flattened and the 0x00 padding is dropped, so the whole
+# CSV chunk is produced with integer numpy operations (no per-cell Python work).
+_PAD = 0
+_DIGITS0 = ord("0")
+
+
+def _int_field(q, neg, min_digits=1, frac_digits=0, nan=None):
+    """
+    ASCII matrix for integers q >= 0 (int64), optionally rendered as fixed-point
+    with `frac_digits` decimals, a leading '-' where `neg`, and blank where `nan`.
+    """
+    n = q.shape[0]
+    total_min = max(min_digits, frac_digits + 1)
+    max_q = int(q.max()) if n else 0
+    n_dig = max(total_min, len(str(max_q)))
+    width = n_dig + (1 if frac_digits else 0) + 1  # digits + '.' + sign
+    out = np.full((n, width), _PAD, dtype=np.uint8)
+
+    # number of significant digits per value (at least total_min)
+    sig = np.full(n, 1, dtype=np.int64)
+    p = 10
+    while p <= max_q:
+        sig += (q >= p)
+        p *= 10
+    sig = np.maximum(sig, total_min)
+
+    col = width - 1
+    rem = q.copy()
+    for k in range(n_dig):
+        if frac_digits and k == frac_digits:
+            out[:, col] = ord(".")
+            col -= 1
+        digit = (rem % 10).astype(np.uint8) + _DIGITS0
+        out[:, col] = np.where(k < sig, digit, _PAD)
+        rem //= 10
+        col -= 1
+    # sign goes directly left of the most significant digit
+    if neg is not None and neg.any():
+        sign_col = width - 1 - sig - (1 if frac_digits else 0)
+        rows = np.nonzero(neg)[0]
+        out[rows, sign_col[rows]] = ord("-")
+    if nan is not None and nan.any():
+        out[nan] = _PAD
+    return out
+
+
+def _format_fixed_column(series, decimals):
+    """
+    Vectorized equivalent of `"" if isnan(x) else f"{x:.{decimals}f}"`.
+    Falls back to Python formatting if a corrupt packet contains inf or huge
+    values that would overflow int64 scaling.
+    """
+    x = series.to_numpy(dtype=np.float64, na_value=np.nan)
+    nan = np.isnan(x)
+    scale = 10 ** decimals
+    finite_non_nan = ~nan & np.isfinite(x)
+
+    if np.any(~nan & ~np.isfinite(x)) or (
+        finite_non_nan.any() and float(np.max(np.abs(x[finite_non_nan]))) * scale >= 1e15
+    ):
+        vals = [("" if np.isnan(v) else f"{v:.{decimals}f}") for v in x]
+        width = max((len(v) for v in vals), default=0) or 1
+        return np.array([v.encode("ascii") for v in vals], dtype=f"S{width}").view(np.uint8).reshape(-1, width)
+
+    q = np.rint(np.abs(np.where(nan, 0.0, x)) * scale).astype(np.int64)
+    return _int_field(q, np.signbit(x) & ~nan, frac_digits=decimals, nan=nan)
+
+
+def _format_int_column(series, min_digits=1):
+    arr = series.to_numpy()
+    if np.issubdtype(arr.dtype, np.floating) and np.isnan(arr).any():
+        nan = np.isnan(arr)
+        v = np.where(nan, 0.0, arr).astype(np.int64)
+        return _int_field(np.abs(v), (v < 0) & ~nan, min_digits=min_digits, nan=nan)
+    v = arr.astype(np.int64)
+    return _int_field(np.abs(v), v < 0, min_digits=min_digits)
+
+# "YYYY-MM-DDTHH:MM:SS.mmm" -> "DD/MM/YYYY HH:MM:SS.mmm"
+_ISO_TO_DMY = [8, 9, 7, 5, 6, 4, 0, 1, 2, 3, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]
+
+def _format_time_column(series):
+    """Vectorized strftime("%d/%m/%Y %H:%M:%S") + "." + truncated milliseconds."""
+    vals = series.to_numpy().astype("datetime64[ms]")
+    nat = np.isnat(vals)
+    safe_vals = np.where(nat, np.datetime64("1970-01-01T00:00:00.000", "ms"), vals)
+    iso = np.datetime_as_string(safe_vals, unit="ms")
+    mat = iso.astype("S23").view(np.uint8).reshape(-1, 23)[:, _ISO_TO_DMY].copy()
+    mat[:, [2, 5]] = ord("/")
+    mat[:, 10] = ord(" ")
+    if nat.any():
+        mat[nat] = _PAD
+    return mat
+
+
+def _format_generic_column(series):
+    """Fallback for unexpected columns: Python str() per value (blank for NaN)."""
+    vals = [("" if pd.isna(v) else str(v)) for v in series.to_numpy()]
+    width = max((len(v.encode()) for v in vals), default=0) or 1
+    arr = np.array([v.encode() for v in vals], dtype=f"S{width}")
+    mat = arr.view(np.uint8).reshape(-1, width)
+    # numpy pads 'S' strings on the right with 0x00 -> already droppable padding
+    return mat
+
+
+def _rows_to_bytes(fields, eol: bytes) -> bytes:
+    n = fields[0].shape[0]
+    sep = np.full((n, 1), ord(","), dtype=np.uint8)
+    end = np.frombuffer(eol, dtype=np.uint8)[None, :].repeat(n, axis=0)
+    pieces = []
+    for i, f in enumerate(fields):
+        if i:
+            pieces.append(sep)
+        pieces.append(f)
+    pieces.append(end)
+    mat = np.hstack(pieces).ravel()
+    return mat[mat != _PAD].tobytes()
 
 
 class ExportManager:
@@ -148,38 +272,38 @@ class ExportManager:
                     "Bar Pressure [hPa]": 0,
                 }
 
-                chunk_size = 100_000
+                chunk_size = 250_000
                 total_rows = len(dataframe)
+                columns = list(dataframe.columns)
+                eol = os.linesep  # same line terminator pandas.to_csv used before
 
-                for start_idx in range(0, total_rows, chunk_size):
-                    chunk = dataframe.iloc[start_idx : start_idx + chunk_size].copy()
+                # Fully vectorized formatting into a byte matrix (no per-cell Python
+                # lambdas / per-row strftime). Output is byte-identical to the previous
+                # f"{x:.{d}f}" + strftime + DataFrame.to_csv implementation.
+                eol_b = eol.encode()
+                with open(output_path, "wb") as fh:
+                    fh.write((",".join(columns) + eol).encode("utf-8"))
 
-                    time_str = chunk["Time"].dt.strftime("%d/%m/%Y %H:%M:%S")
-                    ms_str = (chunk["Time"].dt.microsecond // 1000).astype(str).str.zfill(3)
-                    chunk["Time"] = time_str + "." + ms_str
+                    for start_idx in range(0, total_rows, chunk_size):
+                        chunk = dataframe.iloc[start_idx : start_idx + chunk_size]
 
-                    for col, decimals in col_formats.items():
-                        if col in chunk.columns:
-                            chunk[col] = chunk[col].map(
-                                lambda x, d=decimals: "" if pd.isna(x) else f"{x:.{d}f}"
-                            )
+                        fields = []
+                        for col in columns:
+                            if col == "Time":
+                                fields.append(_format_time_column(chunk[col]))
+                            elif col == "Millisecond":
+                                fields.append(_format_int_column(chunk[col], min_digits=3))
+                            elif col in col_formats:
+                                fields.append(_format_fixed_column(chunk[col], col_formats[col]))
+                            elif pd.api.types.is_integer_dtype(chunk[col]):
+                                fields.append(_format_int_column(chunk[col]))
+                            else:
+                                fields.append(_format_generic_column(chunk[col]))
 
-                    if "Millisecond" in chunk.columns:
-                        chunk["Millisecond"] = (
-                            chunk["Millisecond"].astype(int).map(lambda x: f"{x:03d}")
-                        )
+                        fh.write(_rows_to_bytes(fields, eol_b))
 
-                    is_first = start_idx == 0
-                    chunk.to_csv(
-                        output_path,
-                        mode="w" if is_first else "a",
-                        header=is_first,
-                        index=False,
-                        sep=",",
-                    )
-                    # Yield the GIL between chunks so the CLI spinner stays smooth
-                    import time
-                    time.sleep(0)
+                        # Yield the GIL between chunks so the CLI spinner stays smooth
+                        time.sleep(0)
 
                 logger.info(f"Saved IMU CSV: {new_filename}")
                 return True

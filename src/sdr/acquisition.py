@@ -11,6 +11,12 @@ BIT_MS = 20  # GPS navigation data bit duration (20 ms)
 USE_BIT_SYNC_20MS = True
 USE_CODE_PHASE_AIDING = True
 
+# Doppler bin spacing of the BLIND (no-anchor) search. 50 Hz = original behaviour.
+# With 8 ms coherent integration the worst-case scalloping loss is ~0.6 dB at 50 Hz and
+# ~2.4 dB at 100 Hz (half the cells -> ~2x faster blind search). Doppler and code phase of
+# detected satellites are re-estimated by the 20 ms bit-sync refinement either way.
+BLIND_DOPPLER_STEP_HZ = 50.0
+
 # Pre-computed constant 1ms frequency & time grids
 _FREQ_K = np.fft.fftfreq(N_MS, d=1.0 / N_MS)
 _T_1MS = np.arange(N_MS, dtype=np.float64) / FS
@@ -274,8 +280,10 @@ def _search_doppler_grid(seg_3d, codes_f, bins_per_prn, g_times_s, c_times_s, gr
         idx = np.fromiter((m[0] for m in members), dtype=np.int64, count=len(members))
         codes_sel = codes_f if len(idx) == n_prn else codes_f[idx]
         prod = F_aligned[None, :, :] * codes_sel[:, None, :]
-        mag = np.abs(np.fft.ifft(prod, axis=2))
-        mag *= mag
+        corr = np.fft.ifft(prod, axis=2)
+        # |z|^2 as re^2 + im^2 (avoids the sqrt inside np.abs; identical result)
+        mag = corr.real * corr.real
+        mag += corr.imag * corr.imag
         power = mag.sum(axis=1, dtype=np.float64)
 
         means = np.mean(power, axis=1)
@@ -318,8 +326,9 @@ def acquire_constellation(
 
     doppler_step = 50.0
     if doppler_centers is None:
+        doppler_step = float(BLIND_DOPPLER_STEP_HZ)
         prn_list = list(prn_fft_dict.keys())
-        full_bins = np.arange(-5000, 5050, doppler_step).astype(np.int64)
+        full_bins = np.arange(-5000, 5000 + doppler_step, doppler_step).astype(np.int64)
         bins_per_prn = [full_bins] * len(prn_list)
     else:
         prn_list = [p for p in doppler_centers if p in prn_fft_dict]

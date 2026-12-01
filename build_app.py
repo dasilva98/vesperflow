@@ -60,6 +60,8 @@ args = [
     "--hidden-import=scipy.spatial.transform._rotation_groups",
     "--hidden-import=questionary",
     "--hidden-import=prompt_toolkit",
+    "--hidden-import=certifi",
+    "--collect-data=certifi",  # ship cacert.pem so HTTPS verification works in the frozen exe
     "--clean",
     "--noconfirm",
 ]

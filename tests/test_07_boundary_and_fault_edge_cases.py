@@ -154,7 +154,12 @@ def test_57_ephemeris_cache_hit_offline_execution(tmp_path, monkeypatch):
     dt = datetime(2025, 9, 29)
     doy = dt.timetuple().tm_yday
     cached_file = eph_dir / f"BRDC_{dt.year}_{doy:03d}.rnx"
-    cached_file.write_text("x" * 15000, encoding="utf-8")
+    cached_file.write_text(
+        "     3.04           N: GNSS NAV DATA    M: Mixed            RINEX VERSION / TYPE\n"
+        "                                                            END OF HEADER\n"
+        + (" " * 15000),
+        encoding="utf-8",
+    )
 
     monkeypatch.setattr(
         "urllib.request.urlopen",
@@ -171,12 +176,15 @@ def test_58_ephemeris_mirror_fallback(tmp_path, monkeypatch):
 
     class MockResponse:
         def read(self):
-            return gzip.compress(b"Valid RINEX Payload")
+            return gzip.compress(
+                b"     3.04           N: GNSS NAV DATA    M: Mixed            RINEX VERSION / TYPE\n"
+                b"Valid RINEX Payload                                         END OF HEADER\n"
+            )
         def __enter__(self): return self
         def __exit__(self, *a): pass
 
     call_count = {"calls": 0}
-    def mock_urlopen(req, timeout=20):
+    def mock_urlopen(req, timeout=20, context=None):
         call_count["calls"] += 1
         if call_count["calls"] == 1:
             raise OSError("Primary mirror timeout")
@@ -189,6 +197,37 @@ def test_58_ephemeris_mirror_fallback(tmp_path, monkeypatch):
 
     assert call_count["calls"] == 2
     assert "Valid RINEX Payload" in open(res, encoding="utf-8").read()
+
+def test_58b_ephemeris_cert_failure_never_disables_verification(tmp_path, monkeypatch):
+    """Test 58b: A TLS certificate failure must not be retried with verification disabled."""
+    import ssl
+    import urllib.error
+
+    contexts = []
+    def mock_urlopen(req, timeout=20, context=None):
+        contexts.append(context)
+        raise urllib.error.URLError(ssl.SSLCertVerificationError("CERTIFICATE_VERIFY_FAILED"))
+
+    monkeypatch.setattr("urllib.request.urlopen", mock_urlopen)
+    with pytest.raises(RuntimeError, match="certificate verification failed"):
+        fetch_rinex_ephemeris(datetime(2025, 9, 29), cache_dir=str(tmp_path / "eph"))
+
+    assert contexts and all(c is not None and c.verify_mode == ssl.CERT_REQUIRED for c in contexts)
+    assert not list((tmp_path / "eph").glob("*.rnx"))
+
+
+def test_58c_ephemeris_rejects_non_rinex_payload(tmp_path, monkeypatch):
+    """Test 58c: An HTML error page / garbage payload is not cached as ephemeris."""
+    class Resp:
+        def read(self): return gzip.compress(b"<html>Not Found</html>")
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+
+    monkeypatch.setattr("urllib.request.urlopen", lambda *a, **k: Resp())
+    with pytest.raises(RuntimeError):
+        fetch_rinex_ephemeris(datetime(2025, 9, 29), cache_dir=str(tmp_path / "eph"))
+    assert not list((tmp_path / "eph").glob("*.rnx"))
+
 
 def test_59_scan_raw_files_unwraps_parent_wrapper_folder(tmp_path):
     """Test 59: Extra parent wrapper folder (e.g., raw/MyVesperData/tag1/...) splits tags cleanly."""

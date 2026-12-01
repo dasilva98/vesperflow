@@ -648,6 +648,13 @@ USE_GUIDED_ACQUISITION = True
 GUIDED_DOPPLER_HALFWIDTH_HZ = 600.0
 BOOTSTRAP_MIN_SNAPSHOTS = 16   # Max snapshots solved serially while looking for the first anchor fix
 GUIDED_CHUNK_PER_WORKER = 4    # Anchor (position/clock/frequency) is refreshed after every chunk
+# Blind fallback after a weak guided search (< 4 SVs). Set SKIP_REDUNDANT_BLIND_FALLBACK
+# = False for the original behaviour (always fall back). Otherwise the blind search only
+# runs when the anchor looks wrong: <= GUIDED_FALLBACK_MAX_SVS satellites found, or the
+# found satellites share a Doppler offset > GUIDED_DRIFT_FALLBACK_HZ from prediction.
+SKIP_REDUNDANT_BLIND_FALLBACK = True
+GUIDED_FALLBACK_MAX_SVS = 1
+GUIDED_DRIFT_FALLBACK_HZ = 300.0
 
 _SNAP_RE = re.compile(r"snap\.(\d{4})_(\d{2})_(\d{2})_(\d{2})_(\d{2})_(\d{2})")
 _W_PRNS = None
@@ -718,6 +725,21 @@ def _estimate_freq_bias(detections: list, eph_db: dict, t: float, rx_ecef) -> fl
     return float(np.median(offsets)) if offsets else 0.0
 
 
+def _guided_anchor_suspect(detections: list, centers: dict) -> bool:
+    """
+    True if a weak guided result may be caused by a stale anchor (moved receiver,
+    oscillator drift) rather than by weak signals -> run the blind search.
+    """
+    if not SKIP_REDUNDANT_BLIND_FALLBACK:
+        return True
+    if len(detections) <= GUIDED_FALLBACK_MAX_SVS:
+        return True
+    offsets = [abs(d["doppler_hz"] - centers[d["prn"]]) for d in detections if d["prn"] in centers]
+    # A common Doppler offset means the TCXO frequency bias has drifted: satellites near
+    # the edge of the +/- window may have been missed.
+    return bool(offsets) and float(np.median(offsets)) > GUIDED_DRIFT_FALLBACK_HZ
+
+
 def _blind_detections(filepath: str, prns: dict) -> list:
     res = _worker_acquire(filepath, prns)
     return res[3] if res is not None else []
@@ -742,7 +764,11 @@ def _worker_snapshot(task: dict) -> dict:
                 doppler_centers=centers, doppler_halfwidth=GUIDED_DOPPLER_HALFWIDTH_HZ,
             )
         # Only fall back to full blind search if the 80ms fast gate passed (cfar > 0.0)
-        if len(detections) < 4 and cfar > 0.0:
+        # and the anchor itself looks wrong. When the guided search finds 2-3 SVs right
+        # where they were predicted, the anchor is fine and the snapshot is simply weak
+        # (canopy): the blind search has a higher CFAR threshold over more cells and
+        # cannot find more real satellites, it only costs ~5x the guided search time.
+        if len(detections) < 4 and cfar > 0.0 and _guided_anchor_suspect(detections, centers):
             blind = _blind_detections(filepath, prns)
             if len(blind) > len(detections):
                 detections = blind
@@ -1001,6 +1027,16 @@ def solve_session_directory(
                 if master_pbar is not None:
                     master_pbar.update(1)
 
+        # tqdm throttles redraws (mininterval), so the final burst of updates from the
+        # last chunk is often never drawn and the bar would sit at ~98% for the whole
+        # Pass-2 / CSV phase. Force a final redraw and label the next phase.
+        pbar.set_postfix(
+            locks=n_acquired,
+            fixes=sum(1 for r in pass1_records if r["sol"] is not None),
+            refresh=False,
+        )
+        pbar.refresh()
+
         if n_acquired == 0:
             return False, "No snapshots contained >= 3 satellite locks (indoor/noisy session)."
 
@@ -1008,6 +1044,7 @@ def solve_session_directory(
         if USE_TWO_PASS_CLOCK_MODEL:
             clock_fn = _fit_session_clock_model(pass1_records)
             if clock_fn is not None:
+                pbar.set_description_str(f"⏱️  Clock Pinning ({session_name})", refresh=True)
                 session_sign = state["anchor"]["sign"] if state["anchor"] else None
                 jobs = []
                 for rec in pass1_records:

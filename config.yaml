@@ -35,7 +35,7 @@ report_components:
 # GPS Solver Configuration
 # =====================================================================
 gps_solver: "sdr"      # Options: "sdr" (Native cross-platform solver) or "geotag" (Legacy Windows exe)
-gps_region: "europe"   # Options:
+gps_region: "affenwald"   # Options:
                        #   - Global: "global"
                        #   - Continents/Macro: "europe", "north_america", "central_america", "south_america",
                        #                       "africa", "east_africa", "southern_africa", "asia",

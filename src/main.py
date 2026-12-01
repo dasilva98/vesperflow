@@ -48,6 +48,24 @@ def extract_sequence_index(filepath):
     return int(match.group(1)) if match else 0
 
 
+def count_progress_units(all_sessions, config, aud_limit=None, gps_limit=None):
+    """
+    Total number of master progress-bar steps:
+      IMU: 1 per file | Audio: 1 per file
+      GPS: 1 per .BIN unpack (+1 per snapshot scan in SDR mode)
+           +1 per session for the final GPS step (Pass-2 re-solve, CSV export),
+           so the total bar cannot reach 100% while the GPS stage is still running.
+    """
+    solver_mode = config.get("gps_solver", "sdr").strip().lower()
+    gps_weight = 2 if solver_mode == "sdr" else 1
+    total = 0
+    for f in all_sessions.values():
+        n_gps = len(f["gps"][:gps_limit]) if gps_limit else len(f["gps"])
+        n_aud = len(f["aud"][:aud_limit]) if aud_limit else len(f["aud"])
+        total += len(f["imu"]) + n_aud + gps_weight * n_gps + (1 if n_gps else 0)
+    return total
+
+
 def main():
     pd.set_option("display.max_columns", None)
 
@@ -82,15 +100,7 @@ def main():
     AUD_TEST_LIMIT = config.get("AUD_TEST_LIMIT", None)
     GPS_TEST_LIMIT = config.get("GPS_TEST_LIMIT", None)
 
-    solver_mode = config.get("gps_solver", "sdr").strip().lower()
-    gps_weight = 2 if solver_mode == "sdr" else 1 # 1 for .BIN unpack + 1 for SDR scan
-
-    grand_total_files = sum(
-        len(f["imu"])
-        + (len(f["aud"][:AUD_TEST_LIMIT]) if AUD_TEST_LIMIT else len(f["aud"]))
-        + gps_weight * (len(f["gps"][:GPS_TEST_LIMIT]) if GPS_TEST_LIMIT else len(f["gps"]))
-        for f in all_sessions.values()
-    )
+    grand_total_files = count_progress_units(all_sessions, config, AUD_TEST_LIMIT, GPS_TEST_LIMIT)
 
     # Redirect logger output through tqdm so bars stay pinned cleanly at the bottom
     with AnimatedTqdm(
