@@ -1,6 +1,6 @@
 # Global Constants
 PROJECT_NAME = "VesperFlow"
-VERSION = "1.5.1"
+VERSION = "1.5.2"
 BUILD_TYPE = ""  # Leave empty for stable/release versions. Use "Beta" or "Alpha" for testing.
 
 # Derived Constants

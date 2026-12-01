@@ -1,8 +1,10 @@
 import gzip
-from datetime import datetime
+import pytest
+import struct
+import logging
 import numpy as np
 import pandas as pd
-import pytest
+from datetime import datetime
 
 from src.core.file_scanner import scan_raw_files
 from src.core.export_manager import ExportManager
@@ -187,3 +189,89 @@ def test_58_ephemeris_mirror_fallback(tmp_path, monkeypatch):
 
     assert call_count["calls"] == 2
     assert "Valid RINEX Payload" in open(res, encoding="utf-8").read()
+
+def test_59_scan_raw_files_unwraps_parent_wrapper_folder(tmp_path):
+    """Test 59: Extra parent wrapper folder (e.g., raw/MyVesperData/tag1/...) splits tags cleanly."""
+    wrapper = tmp_path / "MyVesperData"
+    for tag in ("20250929_vesper1", "20250929_vesper2", "20250929_vesper4"):
+        (wrapper / tag / "imu" / "0").mkdir(parents=True)
+        (wrapper / tag / "aud" / "0").mkdir(parents=True)
+        (wrapper / tag / "gps" / "0").mkdir(parents=True)
+        (wrapper / tag / "imu" / "0" / "0M.BIN").touch()
+        (wrapper / tag / "aud" / "0" / "0U.BIN").touch()
+        (wrapper / tag / "gps" / "0" / "0G.BIN").touch()
+
+    sessions = scan_raw_files(str(tmp_path))
+    assert set(sessions.keys()) == {"20250929_vesper1", "20250929_vesper2", "20250929_vesper4"}
+    for tag in sessions:
+        assert len(sessions[tag]["imu"]) == 1
+        assert len(sessions[tag]["aud"]) == 1
+        assert len(sessions[tag]["gps"]) == 1
+
+
+def test_60_scan_raw_files_disambiguates_deeply_nested_same_name_tags(tmp_path):
+    """Test 60: Identical tag folder names under different parent folders get disambiguated."""
+    for week in ("Week1", "Week2"):
+        d = tmp_path / "Affenwald" / week / "tag1" / "imu" / "0"
+        d.mkdir(parents=True)
+        (d / "0M.BIN").touch()
+
+    sessions = scan_raw_files(str(tmp_path))
+    assert set(sessions.keys()) == {"Week1_tag1", "Week2_tag1"}
+    assert len(sessions["Week1_tag1"]["imu"]) == 1
+    assert len(sessions["Week2_tag1"]["imu"]) == 1
+
+
+def test_61_scan_raw_files_unites_direct_single_tag_drop(tmp_path):
+    """Test 61: Dropping a single tag's imu/aud/gps folders directly into raw unites them into 1 session."""
+    for sensor, fname in (("imu", "0M.BIN"), ("aud", "0U.BIN"), ("gps", "0G.BIN")):
+        d = tmp_path / sensor / "0"
+        d.mkdir(parents=True)
+        (d / fname).touch()
+
+    sessions = scan_raw_files(str(tmp_path))
+    assert len(sessions) == 1
+    files_map = next(iter(sessions.values()))
+    assert len(files_map["imu"]) == 1
+    assert len(files_map["aud"]) == 1
+    assert len(files_map["gps"]) == 1
+
+
+def test_62_scan_raw_files_keeps_numeric_tag_folders_separate_and_skips_macosx(tmp_path):
+    """Test 62: Numeric tag folders with overlapping 0M.BIN stay separate; __MACOSX is ignored."""
+    for tag_num in ("1", "2"):
+        d = tmp_path / tag_num
+        d.mkdir()
+        (d / "0M.BIN").touch()
+
+    junk = tmp_path / "__MACOSX" / "1"
+    junk.mkdir(parents=True)
+    (junk / "._0M.BIN").touch()
+    (junk / "0M.BIN").touch()
+
+    sessions = scan_raw_files(str(tmp_path))
+    assert set(sessions.keys()) == {"1", "2"}
+    assert len(sessions["1"]["imu"]) == 1
+    assert len(sessions["2"]["imu"]) == 1
+
+
+def test_63_scan_raw_files_warns_on_mixed_device_collision(tmp_path, caplog):
+    """Test 63: Duplicate sequence files from distinct DeviceIDs in one session trigger a collision warning."""
+    # Note: because c0 and c1 overlap on 0M.BIN, they intentionally stay separate unless
+    # dumped directly under the same sensor folder via non-chunk subfolders or nested sensor dirs.
+    # Place them under same-named sensor subfolders inside one tag to force a mixed-session collision:
+    mixed_a = tmp_path / "accidentally_mixed" / "imu"
+    mixed_b = tmp_path / "accidentally_mixed" / "motion"
+    mixed_a.mkdir(parents=True)
+    mixed_b.mkdir(parents=True)
+    (mixed_a / "0M.BIN").write_bytes(struct.pack("<II", 0xDEAFDAC0, 0xAAAAAAAA))
+    (mixed_b / "0M.BIN").write_bytes(struct.pack("<II", 0xDEAFDAC0, 0xBBBBBBBB))
+
+    with caplog.at_level(logging.WARNING, logger="vesperflow"):
+        sessions = scan_raw_files(str(tmp_path))
+
+    assert "accidentally_mixed" in sessions
+    assert any(
+        "[COLLISION]" in rec.message and "AAAAAAAA" in rec.message and "BBBBBBBB" in rec.message
+        for rec in caplog.records
+    )
