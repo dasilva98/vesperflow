@@ -57,6 +57,7 @@ args = [
     "--hidden-import=scipy.optimize",
     "--hidden-import=scipy.stats",
     "--hidden-import=scipy.special",
+    "--hidden-import=scipy.fft",
     "--hidden-import=scipy.spatial.transform._rotation_groups",
     "--hidden-import=questionary",
     "--hidden-import=prompt_toolkit",

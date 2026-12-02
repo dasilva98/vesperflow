@@ -115,52 +115,57 @@ def main():
     grand_total_files = count_progress_units(all_sessions, config, AUD_TEST_LIMIT, GPS_TEST_LIMIT)
 
     # Redirect logger output through tqdm so bars stay pinned cleanly at the bottom
-    with AnimatedTqdm(
-        total=grand_total_files,
-        desc="📦 Total Pipeline Progress",
-        unit="file",
-        position=1,
-        leave=False,
-        mininterval=0.2,
-        dynamic_ncols=True,
-    ) as master_pbar:
+    from src.sdr.solver import _shutdown_pool
+    try:
+        with AnimatedTqdm(
+            total=grand_total_files,
+            desc="📦 Total Pipeline Progress",
+            unit="file",
+            position=1,
+            leave=False,
+            mininterval=0.2,
+            dynamic_ncols=True,
+        ) as master_pbar:
+    
+            # ======== MAIN LOOP ======== (Iterates over each Recording/Tag/Session)
+            for session_id, files_map in all_sessions.items():
+                logger.info(f"Processing Session: {session_id}")
+    
+                # ---Initialize Session Metrics---
+                sess_metrics = {
+                    "id": session_id,
+                    "start_time": None,
+                    "end_time": None,
+                    "imu_ok": 0, "aud_ok": 0, "gps_ok": 0, "gps_attempts": 0,
+                    "duration_imu_sec": 0.0, "aud_duration": 0.0,
+                    "gps_fixes": 0, "files_total": 0,
+                }
+    
+                session_device_id = None
+    
+                # --- STAGE 1: IMU ---
+                session_device_id = process_imu_session(
+                    session_id, files_map["imu"], exporter, reporter, sess_metrics,
+                    extract_sequence_index, master_pbar, logger
+                ) or session_device_id
+    
+                # --- STAGE 2: AUDIO ---
+                session_device_id = process_audio_session(
+                    session_id, files_map["aud"], exporter, reporter, sess_metrics,
+                    session_device_id, extract_sequence_index, master_pbar, logger, AUD_TEST_LIMIT
+                ) or session_device_id
+    
+                # --- STAGE 3: GPS ---
+                process_gps_session(
+                    session_id, files_map["gps"], exporter, reporter, sess_metrics,
+                    session_device_id, extract_sequence_index, master_pbar, logger, config, processed_folder, GPS_TEST_LIMIT
+                )
+    
+                # SAVE SESSION STATS TO REPORTER
+                reporter.add_session(sess_metrics)
+    finally:
+        _shutdown_pool()
 
-        # ======== MAIN LOOP ======== (Iterates over each Recording/Tag/Session)
-        for session_id, files_map in all_sessions.items():
-            logger.info(f"Processing Session: {session_id}")
-
-            # ---Initialize Session Metrics---
-            sess_metrics = {
-                "id": session_id,
-                "start_time": None,
-                "end_time": None,
-                "imu_ok": 0, "aud_ok": 0, "gps_ok": 0, "gps_attempts": 0,
-                "duration_imu_sec": 0.0, "aud_duration": 0.0,
-                "gps_fixes": 0, "files_total": 0,
-            }
-
-            session_device_id = None
-
-            # --- STAGE 1: IMU ---
-            session_device_id = process_imu_session(
-                session_id, files_map["imu"], exporter, reporter, sess_metrics,
-                extract_sequence_index, master_pbar, logger
-            ) or session_device_id
-
-            # --- STAGE 2: AUDIO ---
-            session_device_id = process_audio_session(
-                session_id, files_map["aud"], exporter, reporter, sess_metrics,
-                session_device_id, extract_sequence_index, master_pbar, logger, AUD_TEST_LIMIT
-            ) or session_device_id
-
-            # --- STAGE 3: GPS ---
-            process_gps_session(
-                session_id, files_map["gps"], exporter, reporter, sess_metrics,
-                session_device_id, extract_sequence_index, master_pbar, logger, config, processed_folder, GPS_TEST_LIMIT
-            )
-
-            # SAVE SESSION STATS TO REPORTER
-            reporter.add_session(sess_metrics)
     # Save Processing Report
     reporter.save_report(processed_folder, logger)
     logger.info("=" * 100)

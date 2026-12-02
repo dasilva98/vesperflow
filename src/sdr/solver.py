@@ -3,16 +3,17 @@ import re
 import glob
 import math
 import logging
+import atexit
+from collections import deque
 from datetime import datetime
 from typing import Any
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 import numpy as np
-import pandas as pd
 from scipy.optimize import least_squares
 from tqdm import tqdm
 
 from src.core.constants import REGION_PRESETS
-from src.core.menu import get_all_regions
 from src.sdr.acquisition import (
     F_L1, generate_native_prns, acquire_constellation, acquire_ephemeris_aided, USE_CODE_PHASE_AIDING
 )
@@ -35,6 +36,8 @@ USE_SUBSET_OUTLIER_REJECT = True
 USE_TWO_PASS_CLOCK_MODEL = True
 WRITE_DIAGNOSTICS_CSV = True
 USE_ANALYTIC_JACOBIAN = True
+# Verification hook: set False to keep full Pass-1 records (3C byte-identity check).
+SLIM_RECORDS = True
 
 # Test hook: the most recently constructed WLS model (used by test_09).
 _LAST_WLS_MODEL = None
@@ -93,6 +96,7 @@ def resolve_region(region):
     instead of re-reading data/regions.json for every snapshot. Tuples pass through.
     """
     if isinstance(region, str):
+        from src.core.menu import get_all_regions
         all_presets = get_all_regions()
         key = region.strip().lower().replace(" ", "_")
         return tuple(all_presets.get(key, all_presets["global"]))
@@ -114,6 +118,7 @@ def estimate_initial_location_from_doppler(
         return llh_to_ecef(*prior_llh), sv_states
 
     if isinstance(region, str):
+        from src.core.menu import get_all_regions
         all_presets = get_all_regions()
         key = region.strip().lower().replace(" ", "_")
         lat_min, lat_max, lon_min, lon_max, step = all_presets.get(key, all_presets["global"])
@@ -722,7 +727,7 @@ def _fit_session_clock_model(pass1_records: list):
 USE_GUIDED_ACQUISITION = True
 GUIDED_DOPPLER_HALFWIDTH_HZ = 600.0
 BOOTSTRAP_MIN_SNAPSHOTS = 16   # Max snapshots solved serially while looking for the first anchor fix
-GUIDED_CHUNK_PER_WORKER = 4    # Anchor (position/clock/frequency) is refreshed after every chunk
+GUIDED_CHUNK_PER_WORKER = 3    # Sliding-window depth per worker (anchor refreshed after every absorb)
 # Blind fallback after a weak guided search (< 4 SVs). Set SKIP_REDUNDANT_BLIND_FALLBACK
 # = False for the original behaviour (always fall back). Otherwise the blind search only
 # runs when the anchor looks wrong: <= GUIDED_FALLBACK_MAX_SVS satellites found, or the
@@ -881,6 +886,100 @@ def _worker_pass2(task: dict):
     )
 
 
+def _worker_solve(task: dict):
+    """Worker: full navigation solve for a bootstrap snapshot (no anchor hints)."""
+    return solve_coarse_time_position(
+        task["detections"],
+        task["eph_db"],
+        task["tow"],
+        region=task["region"],
+        reference_alt=task["ref_alt"],
+        filepath=task["filepath"],
+        prn_dict=_worker_prns(),
+        sign_hint=None,
+        dt_hint=None,
+    )
+
+
+WORKER_MAX_TASKS = None
+_POOL_CACHE: dict = {}
+_POOL_KEY = None
+
+
+def _available_cpus() -> int:
+    try:
+        return len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        return os.cpu_count() or 1
+
+
+def _cancel_pending(futs):
+    for f in list(futs):
+        if not getattr(f, "done", lambda: True)():
+            getattr(f, "cancel", lambda: None)()
+
+
+def _invalidate_pool():
+    global _POOL_KEY
+    for key, ex in list(_POOL_CACHE.items()):
+        try:
+            ex.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+    _POOL_CACHE.clear()
+    _POOL_KEY = None
+
+
+def _get_executor(n_workers: int, prn_dict: dict):
+    global _POOL_KEY
+    cls = ProcessPoolExecutor
+    key = (cls, n_workers)
+    ex = _POOL_CACHE.get(key)
+    if ex is not None and getattr(ex, "_broken", False):
+        try:
+            ex.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+        _POOL_CACHE.pop(key, None)
+        ex = None
+    if ex is None:
+        kwargs = {
+            "max_workers": n_workers,
+            "initializer": _init_worker,
+            "initargs": (prn_dict,),
+        }
+        start = os.environ.get("VESPERFLOW_MP_START")
+        if start:
+            import multiprocessing as mp
+            kwargs["mp_context"] = mp.get_context(start)
+        if WORKER_MAX_TASKS is not None:
+            kwargs["max_tasks_per_child"] = WORKER_MAX_TASKS
+        try:
+            ex = cls(**kwargs)
+        except TypeError:
+            # ThreadPoolExecutor / test fakes do not accept process-only kwargs.
+            kwargs.pop("mp_context", None)
+            kwargs.pop("max_tasks_per_child", None)
+            ex = cls(**kwargs)
+        _POOL_CACHE[key] = ex
+    _POOL_KEY = key
+    return ex
+
+
+def _shutdown_pool():
+    global _POOL_KEY
+    for key, ex in list(_POOL_CACHE.items()):
+        try:
+            ex.shutdown(wait=True, cancel_futures=True)
+        except Exception:
+            pass
+    _POOL_CACHE.clear()
+    _POOL_KEY = None
+
+
+atexit.register(_shutdown_pool)
+
+
 def solve_session_directory(
     dat_folder: str,
     output_dir: str,
@@ -967,10 +1066,33 @@ def solve_session_directory(
     pass1_records: list[dict[str, Any]] = []
     all_scanned = []
     n_acquired = 0
+    n_fixes = 0
+
+    def _slim_sol(sol):
+        if not SLIM_RECORDS:
+            out = dict(sol)
+            out["prns"] = " ".join(d["prn"] for d, *_ in sol["sv_details"])
+            return out
+        return {
+            "lat": sol["lat"],
+            "lon": sol["lon"],
+            "alt": sol["alt"],
+            "pdop": sol["pdop"],
+            "hdop": sol["hdop"],
+            "vdop": sol["vdop"],
+            "num_svs": sol["num_svs"],
+            "svs_in_view": sol["svs_in_view"],
+            "snr_avg": sol["snr_avg"],
+            "rms_m": sol["rms_m"],
+            "dt_coarse_s": sol["dt_coarse_s"],
+            "prns": " ".join(d["prn"] for d, *_ in sol["sv_details"]),
+        }
 
     def absorb(filepath, fname, dt, tow, eph_db, detections, sol):
         """Sequential (time-ordered) session state update -- identical rules to the original Pass 1."""
+        nonlocal n_fixes
         if sol is not None:
+            n_fixes += 1
             if sol["num_svs"] >= 5 and sol["rms_m"] < 50.0:
                 # Keep bounding box <= 0.7 deg so subsequent snapshots skip Doppler grid search
                 state["region"] = (
@@ -987,86 +1109,97 @@ def solve_session_directory(
                 }
             state["alt"] = 0.75 * state["alt"] + 0.25 * sol["alt"]
 
+        rec_detections = sol["detections"] if sol is not None else detections
         pass1_records.append({
             "filepath": filepath,
             "fname": fname,
             "dt": dt,
             "tow": tow,
             "eph_db": eph_db,
-            "detections": sol["detections"] if sol is not None else detections,
-            "sol": sol,
+            "detections": rec_detections if len(rec_detections) >= 4 else [],
+            "sol": _slim_sol(sol) if sol is not None else None,
             "region": state["region"],
             "ref_alt": state["alt"],
         })
 
-    n_workers = max(1, min(61, os.cpu_count() or 1))
+    n_workers = max(1, min(61, _available_cpus()))
     boot_limit = max(BOOTSTRAP_MIN_SNAPSHOTS, 2 * n_workers)
-    chunk_size = n_workers * GUIDED_CHUNK_PER_WORKER
+    window_size = n_workers * GUIDED_CHUNK_PER_WORKER
 
-    with ProcessPoolExecutor(max_workers=n_workers, initializer=_init_worker, initargs=(prn_dict,)) as executor, tqdm(
-        total=len(dat_files),
-        desc=f"📡 SDR Acquire + Solve ({session_name})",
-        unit="snap",
-        position=bar_position,
-        leave=False,
-        mininterval=0.1,
-        dynamic_ncols=True,
-    ) as pbar:
+    executor = _get_executor(n_workers, prn_dict)
+    pending_futs = set()
+    try:
+        with tqdm(
+            total=len(dat_files),
+            desc=f"📡 SDR Acquire + Solve ({session_name})",
+            unit="snap",
+            position=bar_position,
+            leave=False,
+            mininterval=0.1,
+            dynamic_ncols=True,
+        ) as pbar:
 
-        def tick(scanned_ok=True):
-            pbar.set_postfix(
-                locks=n_acquired,
-                fixes=sum(1 for r in pass1_records if r["sol"] is not None),
-                refresh=False,
-            )
-            pbar.update(1)
-            if master_pbar is not None:
-                master_pbar.update(1)
-
-        for _ in range(n_unparsed):
-            tick()
-
-        i = 0
-        # --- 1. Bootstrap: blind acquisition in parallel, serial solve until an anchor fix ---
-        while i < len(snaps) and state["anchor"] is None and i < boot_limit:
-            batch = snaps[i : i + n_workers]
-            i += len(batch)
-            futures = [
-                executor.submit(_worker_snapshot, {"filepath": fp, "solve": False})
-                for fp, _, _ in batch
-            ]
-            for (fp, fname, dt), fut in zip(batch, futures):
-                detections = fut.result()["detections"]
-                all_scanned.append((fp, fname, dt, detections))
-                tick()
-                if len(detections) < 3:
-                    continue
-                n_acquired += 1
-                if master_pbar is not None:
-                    master_pbar.total += 1
-                eph_db = require_eph(dt)
-                tow = tow_for(fname, dt)
-                anchor = state["anchor"]
-                sol = solve_coarse_time_position(
-                    detections, eph_db, tow,
-                    region=state["region"], reference_alt=state["alt"],
-                    filepath=fp, prn_dict=prn_dict,
-                    sign_hint=anchor["sign"] if anchor else None,
-                    dt_hint=anchor["dt_coarse"] if anchor else None,
+            def tick(scanned_ok=True):
+                pbar.set_postfix(
+                    locks=n_acquired,
+                    fixes=n_fixes,
+                    refresh=False,
                 )
-                absorb(fp, fname, dt, tow, eph_db, detections, sol)
+                pbar.update(1)
                 if master_pbar is not None:
                     master_pbar.update(1)
 
-        # --- 2. Guided (or blind, if no anchor yet) acquisition + solve inside workers ---
-        while i < len(snaps):
-            chunk = snaps[i : i + chunk_size]
-            i += len(chunk)
-            anchor = state["anchor"]
-            tasks = []
-            for fp, fname, dt in chunk:
+            for _ in range(n_unparsed):
+                tick()
+
+            i = 0
+            # --- 1. Bootstrap: blind acquisition in parallel, parallel solve in time order ---
+            while i < len(snaps) and state["anchor"] is None and i < boot_limit:
+                batch = snaps[i : i + n_workers]
+                i += len(batch)
+                batch_region = state["region"]
+                batch_alt = state["alt"]
+                acq_futs = [
+                    executor.submit(_worker_snapshot, {"filepath": fp, "solve": False})
+                    for fp, _, _ in batch
+                ]
+                pending_futs.update(acq_futs)
+                solve_jobs = []
+                for (fp, fname, dt), fut in zip(batch, acq_futs):
+                    detections = fut.result()["detections"]
+                    pending_futs.discard(fut)
+                    all_scanned.append((fp, fname, dt, tuple(d["prn"] for d in detections)))
+                    tick()
+                    if len(detections) < 3:
+                        continue
+                    n_acquired += 1
+                    if master_pbar is not None:
+                        master_pbar.total += 1
+                    eph_db = require_eph(dt)
+                    tow = tow_for(fname, dt)
+                    task = {
+                        "filepath": fp,
+                        "detections": detections,
+                        "eph_db": eph_db,
+                        "tow": tow,
+                        "region": batch_region,
+                        "ref_alt": batch_alt,
+                    }
+                    sfut = executor.submit(_worker_solve, task)
+                    pending_futs.add(sfut)
+                    solve_jobs.append((fp, fname, dt, tow, eph_db, detections, sfut))
+                for fp, fname, dt, tow, eph_db, detections, sfut in solve_jobs:
+                    sol = sfut.result()
+                    pending_futs.discard(sfut)
+                    absorb(fp, fname, dt, tow, eph_db, detections, sol)
+                    if master_pbar is not None:
+                        master_pbar.update(1)
+
+            # --- 2. Guided (or blind, if no anchor yet) acquisition + solve inside workers ---
+            def _make_guided_task(fp, fname, dt):
                 eph_db = get_eph(dt)
                 tow = tow_for(fname, dt)
+                anchor = state["anchor"]
                 guide = None
                 if anchor is not None and eph_db is not None:
                     guide = {
@@ -1074,7 +1207,7 @@ def solve_session_directory(
                         "freq_bias_hz": anchor["freq_bias_hz"],
                         "t": tow + anchor["dt_coarse"],
                     }
-                tasks.append({
+                return {
                     "filepath": fp,
                     "eph_db": eph_db,
                     "tow": tow,
@@ -1084,59 +1217,84 @@ def solve_session_directory(
                     "sign_hint": anchor["sign"] if anchor else None,
                     "dt_hint": anchor["dt_coarse"] if anchor else None,
                     "guide": guide,
-                })
-            futures = [executor.submit(_worker_snapshot, t) for t in tasks]
-            for (fp, fname, dt), task, fut in zip(chunk, tasks, futures):
+                }
+
+            window = deque()
+            while i < len(snaps) and len(window) < window_size:
+                fp, fname, dt = snaps[i]
+                i += 1
+                task = _make_guided_task(fp, fname, dt)
+                fut = executor.submit(_worker_snapshot, task)
+                pending_futs.add(fut)
+                window.append((fp, fname, dt, task, fut))
+
+            while window:
+                fp, fname, dt, task, fut = window.popleft()
                 res = fut.result()
+                pending_futs.discard(fut)
                 detections = res["detections"]
-                all_scanned.append((fp, fname, dt, detections))
+                all_scanned.append((fp, fname, dt, tuple(d["prn"] for d in detections)))
                 tick()
-                if len(detections) < 3:
-                    continue
-                n_acquired += 1
-                if master_pbar is not None:
-                    master_pbar.total += 1
-                if task["eph_db"] is None:
-                    require_eph(dt)  # raises the stored download/parse error
-                absorb(fp, fname, dt, task["tow"], task["eph_db"], detections, res["sol"])
-                if master_pbar is not None:
-                    master_pbar.update(1)
+                if len(detections) >= 3:
+                    n_acquired += 1
+                    if master_pbar is not None:
+                        master_pbar.total += 1
+                    if task["eph_db"] is None:
+                        require_eph(dt)  # raises the stored download/parse error
+                    absorb(fp, fname, dt, task["tow"], task["eph_db"], detections, res["sol"])
+                    if master_pbar is not None:
+                        master_pbar.update(1)
+                if i < len(snaps):
+                    fp2, fname2, dt2 = snaps[i]
+                    i += 1
+                    task2 = _make_guided_task(fp2, fname2, dt2)
+                    fut2 = executor.submit(_worker_snapshot, task2)
+                    pending_futs.add(fut2)
+                    window.append((fp2, fname2, dt2, task2, fut2))
 
-        # tqdm throttles redraws (mininterval), so the final burst of updates from the
-        # last chunk is often never drawn and the bar would sit at ~98% for the whole
-        # Pass-2 / CSV phase. Force a final redraw and label the next phase.
-        pbar.set_postfix(
-            locks=n_acquired,
-            fixes=sum(1 for r in pass1_records if r["sol"] is not None),
-            refresh=False,
-        )
-        pbar.refresh()
+            # tqdm throttles redraws (mininterval), so the final burst of updates from the
+            # last chunk is often never drawn and the bar would sit at ~98% for the whole
+            # Pass-2 / CSV phase. Force a final redraw and label the next phase.
+            pbar.set_postfix(
+                locks=n_acquired,
+                fixes=n_fixes,
+                refresh=False,
+            )
+            pbar.refresh()
 
-        if n_acquired == 0:
-            return False, "No snapshots contained >= 3 satellite locks (indoor/noisy session)."
+            if n_acquired == 0:
+                return False, "No snapshots contained >= 3 satellite locks (indoor/noisy session)."
 
-        # --- 3. Optional Pass 2: Re-solve with Session Clock Model Pinned (no extra FFT cost) ---
-        if USE_TWO_PASS_CLOCK_MODEL:
-            clock_fn = _fit_session_clock_model(pass1_records)
-            if clock_fn is not None:
-                pbar.set_description_str(f"⏱️  Clock Pinning ({session_name})", refresh=True)
-                session_sign = state["anchor"]["sign"] if state["anchor"] else None
-                jobs = []
-                for rec in pass1_records:
-                    if len(rec["detections"]) >= 4:
-                        jobs.append((rec, executor.submit(_worker_pass2, {
-                            "detections": rec["detections"],
-                            "eph_db": rec["eph_db"],
-                            "tow": rec["tow"],
-                            "region": rec["region"],
-                            "ref_alt": rec["ref_alt"],
-                            "pinned_dt": clock_fn(rec["tow"]),
-                            "sign_hint": session_sign,
-                        })))
-                for rec, fut in jobs:
-                    sol2 = fut.result()
-                    if sol2 is not None:
-                        rec["sol"] = sol2
+            # --- 3. Optional Pass 2: Re-solve with Session Clock Model Pinned (no extra FFT cost) ---
+            if USE_TWO_PASS_CLOCK_MODEL:
+                clock_fn = _fit_session_clock_model(pass1_records)
+                if clock_fn is not None:
+                    pbar.set_description_str(f"⏱️  Clock Pinning ({session_name})", refresh=True)
+                    session_sign = state["anchor"]["sign"] if state["anchor"] else None
+                    jobs = []
+                    for rec in pass1_records:
+                        if len(rec["detections"]) >= 4:
+                            pfut = executor.submit(_worker_pass2, {
+                                "detections": rec["detections"],
+                                "eph_db": rec["eph_db"],
+                                "tow": rec["tow"],
+                                "region": rec["region"],
+                                "ref_alt": rec["ref_alt"],
+                                "pinned_dt": clock_fn(rec["tow"]),
+                                "sign_hint": session_sign,
+                            })
+                            pending_futs.add(pfut)
+                            jobs.append((rec, pfut))
+                    for rec, pfut in jobs:
+                        sol2 = pfut.result()
+                        pending_futs.discard(pfut)
+                        if sol2 is not None:
+                            rec["sol"] = _slim_sol(sol2)
+    except BrokenProcessPool:
+        _invalidate_pool()
+        raise
+    finally:
+        _cancel_pending(pending_futs)
 
     all_scanned.sort(key=lambda x: x[2])
 
@@ -1145,7 +1303,7 @@ def solve_session_directory(
     solved_by_name = {rec["fname"]: rec for rec in pass1_records}
     diag_rows = []
 
-    for idx, (_, fname, dt, blind_dets) in enumerate(all_scanned, 1):
+    for idx, (_, fname, dt, blind_prns) in enumerate(all_scanned, 1):
         rec = solved_by_name.get(fname)
         sol = rec["sol"] if rec is not None else None
         if sol is not None:
@@ -1172,22 +1330,26 @@ def solve_session_directory(
                 "Snapshot": fname,
                 "Status": "FIX",
                 "SVs_Used": sol["num_svs"],
-                "PRNs": " ".join(d["prn"] for d, *_ in sol["sv_details"]),
+                "PRNs": sol["prns"],
                 "RMS_m": f"{sol['rms_m']:.1f}",
                 "Clock_Offset_s": f"{sol['dt_coarse_s']:+.3f}",
             })
         else:
-            n_cand = len(rec["detections"]) if rec is not None else len(blind_dets)
+            rec_dets = rec["detections"] if rec is not None else []
+            n_cand = len(rec_dets) if rec_dets else len(blind_prns)
             reason = f"Only {n_cand} SVs acquired (<4)" if n_cand < 4 else "Solver rejected (high RMS)"
+            prn_text = " ".join(d["prn"] for d in rec_dets) if rec_dets else " ".join(blind_prns)
             diag_rows.append({
                 "Index": idx,
                 "Snapshot": fname,
                 "Status": reason,
                 "SVs_Used": n_cand,
-                "PRNs": " ".join(d["prn"] for d in (rec["detections"] if rec else blind_dets)),
+                "PRNs": prn_text,
                 "RMS_m": "",
                 "Clock_Offset_s": "",
             })
+
+    import pandas as pd
 
     if WRITE_DIAGNOSTICS_CSV and diag_rows:
         diag_csv = os.path.join(output_dir, "Track-sdr-diagnostics.csv")
