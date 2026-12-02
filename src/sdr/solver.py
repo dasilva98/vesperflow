@@ -34,6 +34,10 @@ USE_KLOBUCHAR_IONO = True
 USE_SUBSET_OUTLIER_REJECT = True
 USE_TWO_PASS_CLOCK_MODEL = True
 WRITE_DIAGNOSTICS_CSV = True
+USE_ANALYTIC_JACOBIAN = True
+
+# Test hook: the most recently constructed WLS model (used by test_09).
+_LAST_WLS_MODEL = None
 
 
 def llh_to_ecef(lat_deg: float, lon_deg: float, alt_m: float = 0.0) -> np.ndarray:
@@ -264,6 +268,142 @@ HINT_ACCEPT_RMS_M = 50.0
 HINT_DT_OFFSETS = (-0.25, 0.0, 0.25)
 
 
+class _WlsModel:
+    """Pre-computed WLS model: bit-identical residuals plus an analytic Jacobian."""
+
+    def __init__(self, valid_svs, eph_db, tow, rx_init, reference_alt,
+                 pinned_dt_coarse=None, pinned_dt_sigma=0.05):
+        lat0, lon0, _ = ecef_to_llh(rx_init)
+        self.rx_init = llh_to_ecef(lat0, lon0, reference_alt)
+        self.R_enu = ecef_to_enu_matrix(lat0, lon0)
+        self.iono = eph_db.get("_iono") if USE_KLOBUCHAR_IONO else None
+        self.pinned_dt_coarse = pinned_dt_coarse
+        self.pinned_dt_sigma = pinned_dt_sigma
+        self.n_sv = len(valid_svs)
+        n_sv = self.n_sv
+        self.pos0_arr = np.empty((n_sv, 3), dtype=np.float64)
+        self.vel0_arr = np.empty((n_sv, 3), dtype=np.float64)
+        self.acc0_arr = np.empty((n_sv, 3), dtype=np.float64)
+        self.dt0_arr = np.empty(n_sv, dtype=np.float64)
+        self.ddt0_arr = np.empty(n_sv, dtype=np.float64)
+        self.atmo_arr = np.empty(n_sv, dtype=np.float64)
+        self.weights = np.empty(n_sv, dtype=np.float64)
+        self.tau_arr = np.empty(n_sv, dtype=np.float64)
+
+        for i, (d, _, _, _, _) in enumerate(valid_svs):
+            eph = select_ephemeris(eph_db[d["prn"]], tow)
+            pos0, vel0, dt0, ddt0 = get_sv_state(eph, tow)
+            _, vel_p, _, _ = get_sv_state(eph, tow + 0.5)
+            _, vel_m, _, _ = get_sv_state(eph, tow - 0.5)
+
+            self.pos0_arr[i] = pos0
+            self.vel0_arr[i] = vel0
+            self.acc0_arr[i] = vel_p - vel_m
+            self.dt0_arr[i] = dt0
+            self.ddt0_arr[i] = ddt0
+
+            el0, az0 = calc_el_az(self.rx_init, pos0)
+            tropo0 = 2.3 / max(math.sin(math.radians(max(el0, 5.0))), 0.1)
+            iono0 = klobuchar_delay(self.iono, lat0, lon0, az0, el0, tow)
+            self.atmo_arr[i] = tropo0 + iono0
+            self.weights[i] = math.sqrt(d["metric"]) * math.sin(math.radians(max(el0, 10.0)))
+            self.tau_arr[i] = d["tau_ms"]
+
+        self.weights /= np.mean(self.weights)
+        self.alt_sigma = 15.0 if n_sv >= 6 else 7.0
+        self.R_earth = 6371000.0
+        self.n_jac_recompute = 0
+        self._cache_key = None
+        self._cache = None
+        self._last_meas_fracs = None
+
+    def residuals(self, x, dt_coarse, meas_fracs):
+        d_up = x[2]
+        # 2nd-order Earth curvature correction keeps ellipsoid height exact without iterative ecef_to_llh
+        d_up_eff = d_up - (x[0] * x[0] + x[1] * x[1]) / (2.0 * self.R_earth)
+        rx = self.rx_init + self.R_enu.T @ np.array([x[0], x[1], d_up_eff])
+        c_dtrx = x[3]
+
+        # Propagate satellite positions to t_eval = tow + dt_coarse for flight-time estimate
+        sv_pos = self.pos0_arr + self.vel0_arr * dt_coarse + 0.5 * self.acc0_arr * (dt_coarse * dt_coarse)
+        rvec = sv_pos - rx
+        rho0 = np.linalg.norm(rvec, axis=1)
+        tau_flight = rho0 / C_LIGHT
+
+        # Propagate to transmission time t_tx = tow + (dt_coarse - tau_flight)
+        dt_tx = dt_coarse - tau_flight
+        sv_pos_tx = self.pos0_arr + self.vel0_arr * dt_tx[:, None] + 0.5 * self.acc0_arr * (dt_tx * dt_tx)[:, None]
+        dt_sv_tx = self.dt0_arr + self.ddt0_arr * dt_tx
+
+        # Earth rotation (Sagnac) during signal flight time
+        theta = OMEGA_E * tau_flight
+        c_th, s_th = np.cos(theta), np.sin(theta)
+        sv_rot_x = c_th * sv_pos_tx[:, 0] + s_th * sv_pos_tx[:, 1]
+        sv_rot_y = -s_th * sv_pos_tx[:, 0] + c_th * sv_pos_tx[:, 1]
+        sv_rot_z = sv_pos_tx[:, 2]
+
+        dx = sv_rot_x - rx[0]
+        dy = sv_rot_y - rx[1]
+        dz = sv_rot_z - rx[2]
+        geom_range = np.sqrt(dx * dx + dy * dy + dz * dz)
+
+        pred_ranges = geom_range - C_LIGHT * dt_sv_tx + self.atmo_arr
+        ref_offset = (meas_fracs[0] - pred_ranges[0]) % MS_METERS
+        diffs = (meas_fracs - pred_ranges - ref_offset - c_dtrx + 0.5 * MS_METERS) % MS_METERS - 0.5 * MS_METERS
+
+        res = np.empty(self.n_sv + 2, dtype=np.float64)
+        res[:self.n_sv] = self.weights * diffs
+        res[self.n_sv] = d_up / self.alt_sigma
+        res[self.n_sv + 1] = (
+            (dt_coarse - self.pinned_dt_coarse) / self.pinned_dt_sigma
+            if self.pinned_dt_coarse is not None
+            else dt_coarse * 3.0
+        )
+
+        # Single-slot cache for the analytic Jacobian (trf evaluates fun and jac at the same x).
+        self._cache_key = (x.tobytes(), float(dt_coarse))
+        self._cache = (rx, rvec, rho0, dt_tx, c_th, s_th, dx, dy, dz, geom_range, sv_rot_x, sv_rot_y)
+        self._last_meas_fracs = meas_fracs
+        return res
+
+    def jacobian(self, x, dt_coarse, with_dt):
+        key = (x.tobytes(), float(dt_coarse))
+        if self._cache_key != key:
+            self.residuals(x, dt_coarse, self._last_meas_fracs)
+            self.n_jac_recompute += 1
+        rx, rvec, rho0, dt_tx, c_th, s_th, dx, dy, dz, geom_range, sv_rot_x, sv_rot_y = self._cache
+        n = self.n_sv
+        u_c = rvec / rho0[:, None]
+        v_c = self.vel0_arr + self.acc0_arr * dt_coarse
+        v_tx = self.vel0_arr + self.acc0_arr * dt_tx[:, None]
+        w = np.stack((
+            c_th * v_tx[:, 0] + s_th * v_tx[:, 1],
+            -s_th * v_tx[:, 0] + c_th * v_tx[:, 1],
+            v_tx[:, 2],
+        ), axis=1)
+        u_h = np.stack((dx, dy, dz), axis=1) / geom_range[:, None]
+        k = OMEGA_E * np.stack((sv_rot_y, -sv_rot_x, np.zeros(n)), axis=1)
+        a = np.einsum('ij,ij->i', u_h, w) - C_LIGHT * self.ddt0_arr
+        b = np.einsum('ij,ij->i', u_h, k)
+        kap = (b - a) / C_LIGHT
+        g = u_h + kap[:, None] * u_c
+        h = a + kap * np.einsum('ij,ij->i', u_c, v_c)
+        T = np.array([
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [-x[0] / self.R_earth, -x[1] / self.R_earth, 1.0],
+        ])
+        Jrx = self.R_enu.T @ T
+        J = np.zeros((n + 2, 5 if with_dt else 4))
+        J[:n, :3] = self.weights[:, None] * ((g - g[0]) @ Jrx)
+        J[:n, 3] = -self.weights
+        if with_dt:
+            J[:n, 4] = self.weights * (h[0] - h)
+            J[n + 1, 4] = 1.0 / self.pinned_dt_sigma if self.pinned_dt_coarse is not None else 3.0
+        J[n, 2] = 1.0 / self.alt_sigma
+        return J
+
+
 def _solve_wls_subset(
     valid_svs: list,
     eph_db: dict,
@@ -288,85 +428,18 @@ def _solve_wls_subset(
     Hints are ignored for <= 4 SVs (no redundancy to validate them). hint_fallback=False
     skips the full-grid retry (used for exploratory leave-one-out subsets).
     """
-    lat0, lon0, _ = ecef_to_llh(rx_init)
-    rx_init = llh_to_ecef(lat0, lon0, reference_alt)
-    R_enu = ecef_to_enu_matrix(lat0, lon0)
-    iono = eph_db.get("_iono") if USE_KLOBUCHAR_IONO else None
-
-    n_sv = len(valid_svs)
-    pos0_arr = np.empty((n_sv, 3), dtype=np.float64)
-    vel0_arr = np.empty((n_sv, 3), dtype=np.float64)
-    acc0_arr = np.empty((n_sv, 3), dtype=np.float64)
-    dt0_arr = np.empty(n_sv, dtype=np.float64)
-    ddt0_arr = np.empty(n_sv, dtype=np.float64)
-    atmo_arr = np.empty(n_sv, dtype=np.float64)
-    weights = np.empty(n_sv, dtype=np.float64)
-    tau_arr = np.empty(n_sv, dtype=np.float64)
-
-    for i, (d, _, _, _, _) in enumerate(valid_svs):
-        eph = select_ephemeris(eph_db[d["prn"]], tow)
-        pos0, vel0, dt0, ddt0 = get_sv_state(eph, tow)
-        _, vel_p, _, _ = get_sv_state(eph, tow + 0.5)
-        _, vel_m, _, _ = get_sv_state(eph, tow - 0.5)
-
-        pos0_arr[i] = pos0
-        vel0_arr[i] = vel0
-        acc0_arr[i] = vel_p - vel_m
-        dt0_arr[i] = dt0
-        ddt0_arr[i] = ddt0
-
-        el0, az0 = calc_el_az(rx_init, pos0)
-        tropo0 = 2.3 / max(math.sin(math.radians(max(el0, 5.0))), 0.1)
-        iono0 = klobuchar_delay(iono, lat0, lon0, az0, el0, tow)
-        atmo_arr[i] = tropo0 + iono0
-        weights[i] = math.sqrt(d["metric"]) * math.sin(math.radians(max(el0, 10.0)))
-        tau_arr[i] = d["tau_ms"]
-
-    weights /= np.mean(weights)
-    alt_sigma = 15.0 if n_sv >= 6 else 7.0
-    R_earth = 6371000.0
-
-    def eval_residuals(x, dt_coarse, meas_fracs):
-        d_up = x[2]
-        # 2nd-order Earth curvature correction keeps ellipsoid height exact without iterative ecef_to_llh
-        d_up_eff = d_up - (x[0] * x[0] + x[1] * x[1]) / (2.0 * R_earth)
-        rx = rx_init + R_enu.T @ np.array([x[0], x[1], d_up_eff])
-        c_dtrx = x[3]
-
-        # Propagate satellite positions to t_eval = tow + dt_coarse for flight-time estimate
-        sv_pos = pos0_arr + vel0_arr * dt_coarse + 0.5 * acc0_arr * (dt_coarse * dt_coarse)
-        tau_flight = np.linalg.norm(sv_pos - rx, axis=1) / C_LIGHT
-
-        # Propagate to transmission time t_tx = tow + (dt_coarse - tau_flight)
-        dt_tx = dt_coarse - tau_flight
-        sv_pos_tx = pos0_arr + vel0_arr * dt_tx[:, None] + 0.5 * acc0_arr * (dt_tx * dt_tx)[:, None]
-        dt_sv_tx = dt0_arr + ddt0_arr * dt_tx
-
-        # Earth rotation (Sagnac) during signal flight time
-        theta = OMEGA_E * tau_flight
-        c_th, s_th = np.cos(theta), np.sin(theta)
-        sv_rot_x = c_th * sv_pos_tx[:, 0] + s_th * sv_pos_tx[:, 1]
-        sv_rot_y = -s_th * sv_pos_tx[:, 0] + c_th * sv_pos_tx[:, 1]
-        sv_rot_z = sv_pos_tx[:, 2]
-
-        dx = sv_rot_x - rx[0]
-        dy = sv_rot_y - rx[1]
-        dz = sv_rot_z - rx[2]
-        geom_range = np.sqrt(dx * dx + dy * dy + dz * dz)
-
-        pred_ranges = geom_range - C_LIGHT * dt_sv_tx + atmo_arr
-        ref_offset = (meas_fracs[0] - pred_ranges[0]) % MS_METERS
-        diffs = (meas_fracs - pred_ranges - ref_offset - c_dtrx + 0.5 * MS_METERS) % MS_METERS - 0.5 * MS_METERS
-
-        res = np.empty(n_sv + 2, dtype=np.float64)
-        res[:n_sv] = weights * diffs
-        res[n_sv] = d_up / alt_sigma
-        res[n_sv + 1] = (
-            (dt_coarse - pinned_dt_coarse) / pinned_dt_sigma
-            if pinned_dt_coarse is not None
-            else dt_coarse * 3.0
-        )
-        return res
+    global _LAST_WLS_MODEL
+    model = _WlsModel(valid_svs, eph_db, tow, rx_init, reference_alt,
+                      pinned_dt_coarse, pinned_dt_sigma)
+    _LAST_WLS_MODEL = model
+    rx_init = model.rx_init
+    R_enu = model.R_enu
+    iono = model.iono
+    n_sv = model.n_sv
+    tau_arr = model.tau_arr
+    weights = model.weights
+    alt_sigma = model.alt_sigma
+    R_earth = model.R_earth
 
     def run(signs, dt_grid):
         best_overall = None
@@ -374,9 +447,10 @@ def _solve_wls_subset(
             meas_fracs = ((sign * tau_arr) % 1.0) * MS_METERS
             for dt_c in dt_grid:
                 opt = least_squares(
-                    eval_residuals,
+                    model.residuals,
                     x0=np.zeros(4),
                     args=(dt_c, meas_fracs),
+                    jac=(lambda x, dt_c, mf: model.jacobian(x, dt_c, False)) if USE_ANALYTIC_JACOBIAN else "2-point",
                     loss="soft_l1",
                     f_scale=30.0,
                     bounds=([-150000.0, -150000.0, -300.0, -150000.0],
@@ -391,7 +465,7 @@ def _solve_wls_subset(
         meas_fracs = ((sign * tau_arr) % 1.0) * MS_METERS
 
         def joint_res(p):
-            return eval_residuals(p[:4], p[4], meas_fracs)
+            return model.residuals(p[:4], p[4], meas_fracs)
 
         dt_lo = (pinned_dt_coarse - 0.25) if pinned_dt_coarse is not None else -10.0
         dt_hi = (pinned_dt_coarse + 0.25) if pinned_dt_coarse is not None else  10.0
@@ -399,6 +473,7 @@ def _solve_wls_subset(
         opt_final = least_squares(
             joint_res,
             x0=np.append(best_x, np.clip(best_dtc, dt_lo, dt_hi)),
+            jac=(lambda p: model.jacobian(p[:4], p[4], True)) if USE_ANALYTIC_JACOBIAN else "2-point",
             loss="soft_l1",
             f_scale=30.0,
             bounds=([-150000.0, -150000.0, -300.0, -150000.0, dt_lo],

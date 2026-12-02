@@ -22,6 +22,14 @@ BLIND_DOPPLER_STEP_HZ = 50.0
 _FREQ_K = np.fft.fftfreq(N_MS, d=1.0 / N_MS)
 _T_1MS = np.arange(N_MS, dtype=np.float64) / FS
 
+# PRN block size for the grid kernel (keeps the correlation working set in L2).
+_PRN_BLOCK = 8
+
+# 32x32 factoring of the 1024-point code-Doppler ramp (N_MS = 32*32).
+_RAMP_H = np.where(np.arange(32) < 16, np.arange(32), np.arange(32) - 32) * 32.0
+_RAMP_LF = np.arange(32, dtype=np.float64)
+assert N_MS == 32 * 32
+
 
 @lru_cache(maxsize=32)
 def _cfar_threshold(df: int, p: float) -> float:
@@ -146,8 +154,7 @@ def refine_satellite_bit_sync(
     w = seg[: K * N_MS].reshape(K, N_MS) * ms_phasor[:, None] * sub_phasor[None, :]
 
     F1 = np.fft.fft(w, axis=1)
-    shift_samples = (doppler_hz / F_L1) * FS * ms_times_s
-    phase_ramp = np.exp(-2j * np.pi * shift_samples[:, None] * _FREQ_K[None, :] / N_MS).astype(np.complex64)
+    phase_ramp = _code_doppler_ramp(doppler_hz, ms_times_s)
     corr1 = np.fft.ifft((F1 * phase_ramp) * code_f[None, :], axis=1)
 
     cand = (coarse_lag + np.arange(-3, 4)) % N_MS
@@ -193,9 +200,7 @@ def _coherent_fft_aligned(
     w_sum = np.tensordot(seg_3d, p_c, axes=([1], [0])) * (p_g[:, None] * p_k[None, :])
     F = np.fft.fft(w_sum, axis=1)
 
-    shift_samples = (doppler / F_L1) * FS * group_mid_s
-    phase_ramp = np.exp(-2j * np.pi * shift_samples[:, None] * _FREQ_K[None, :] / N_MS).astype(np.complex64)
-    return F * phase_ramp
+    return F * _code_doppler_ramp(doppler, group_mid_s)
 
 
 def _coherent_fft_base(seg_3d, doppler, g_times_s, c_times_s):
@@ -208,8 +213,10 @@ def _coherent_fft_base(seg_3d, doppler, g_times_s, c_times_s):
 
 
 def _code_doppler_ramp(doppler, group_mid_s):
-    shift_samples = (doppler / F_L1) * FS * group_mid_s
-    return np.exp(-2j * np.pi * shift_samples[:, None] * _FREQ_K[None, :] / N_MS).astype(np.complex64)
+    theta = (-2.0 * np.pi / N_MS) * ((doppler / F_L1) * FS * group_mid_s)
+    A = np.exp(1j * theta[:, None] * _RAMP_H[None, :])
+    B = np.exp(1j * theta[:, None] * _RAMP_LF[None, :])
+    return (A[:, :, None] * B[:, None, :]).astype(np.complex64).reshape(len(theta), N_MS)
 
 
 def fast_signal_gate(seg: np.ndarray, codes_f: np.ndarray, gate_ms: int = 80, coh_ms: int = 5) -> int:
@@ -306,6 +313,10 @@ def _search_doppler_grid(seg_3d, codes_f, bins_per_prn, g_times_s, c_times_s, gr
     best_bin_idx = np.zeros(n_prn, dtype=np.int64)
     best_profile = np.zeros((n_prn, N_MS), dtype=np.float64)
 
+    max_block = min(_PRN_BLOCK, n_prn)
+    buf = np.empty((max_block, G, N_MS), dtype=np.complex64)
+    magbuf = np.empty((max_block, G, N_MS), dtype=np.float32)
+
     base_cache: dict = {}
     for d_int in sorted(bin_to_prns):
         members = bin_to_prns[d_int]
@@ -316,25 +327,29 @@ def _search_doppler_grid(seg_3d, codes_f, bins_per_prn, g_times_s, c_times_s, gr
         F_aligned = np.roll(base_cache[f0], -k, axis=1)
         F_aligned *= _code_doppler_ramp(float(d_int), group_mid_s)
 
-        idx = np.fromiter((m[0] for m in members), dtype=np.int64, count=len(members))
-        codes_sel = codes_f if len(idx) == n_prn else codes_f[idx]
-        prod = F_aligned[None, :, :] * codes_sel[:, None, :]
-        corr = np.fft.ifft(prod, axis=2)
-        # |z|^2 as re^2 + im^2 (avoids the sqrt inside np.abs; identical result)
-        mag = corr.real * corr.real
-        mag += corr.imag * corr.imag
-        power = mag.sum(axis=1, dtype=np.float64)
+        for start in range(0, len(members), _PRN_BLOCK):
+            block = members[start:start + _PRN_BLOCK]
+            b = len(block)
+            idx = np.fromiter((m[0] for m in block), dtype=np.int64, count=b)
+            codes_sel = codes_f if len(idx) == n_prn else codes_f[idx]
+            np.multiply(F_aligned[None, :, :], codes_sel[:, None, :], out=buf[:b])
+            corr = np.fft.ifft(buf[:b], axis=2)
+            assert corr.dtype == np.complex64
+            v = corr.view(np.float32)
+            np.multiply(v, v, out=v)
+            mag = np.add(v[..., 0::2], v[..., 1::2], out=magbuf[:b])
+            power = mag.sum(axis=1, dtype=np.float64)
 
-        means = np.mean(power, axis=1)
-        peaks = np.max(power, axis=1)
-        snrs = np.divide(peaks, means, out=np.zeros_like(peaks), where=means > 0)
+            means = np.mean(power, axis=1)
+            peaks = np.max(power, axis=1)
+            snrs = np.divide(peaks, means, out=np.zeros_like(peaks), where=means > 0)
 
-        for row, (i, j) in enumerate(members):
-            snr_lists[i][j] = snrs[row]
-            if snrs[row] > best_snr[i]:
-                best_snr[i] = snrs[row]
-                best_bin_idx[i] = j
-                best_profile[i] = power[row]
+            for row, (i, j) in enumerate(block):
+                snr_lists[i][j] = snrs[row]
+                if snrs[row] > best_snr[i]:
+                    best_snr[i] = snrs[row]
+                    best_bin_idx[i] = j
+                    best_profile[i] = power[row]
 
     return snr_lists, best_snr, best_bin_idx, best_profile
 
