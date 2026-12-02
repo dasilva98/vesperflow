@@ -110,7 +110,7 @@ Inspect satellite locks, $C/N_0$, Doppler shifts, and WLS pseudorange residuals 
 
     python -m src.tools.gps_inspector <path/to/snap.YYYY_MM_DD_HH_MM_SS_GC0.dat>
 
-Run the offline automated unit test suite (78 tests):
+Run the offline automated unit test suite (103 tests):
 
     pytest -v
 
@@ -122,7 +122,7 @@ Project Structure
     ├── config.yaml ---------------> # Global settings, report toggles & GPS solver priors
     ├── requirements.txt ----------> # Python dependencies
     ├── build_app.py --------------> # PyInstaller script for standalone builds
-    ├── tests/ --------------------> # 78 offline pytest unit & edge-case tests
+    ├── tests/ --------------------> # 103 offline pytest unit & edge-case tests
     ├── external_tools/ -----------> # (Optional) Place legacy GeoTag tools here (Ignored by Git)
     │   └── CG/
     │       ├── GeoTag/ -----------> # GeoTag.exe and its sidecar files (Optional)
