@@ -1,4 +1,16 @@
 import os
+
+# Pin BLAS/OMP thread pools to 1 before pandas/numpy are imported.  The SDR stage
+# runs one worker process per core; per-process BLAS thread pools oversubscribe.
+for _thread_var in (
+    "OPENBLAS_NUM_THREADS",
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+):
+    os.environ.setdefault(_thread_var, "1")
+
 import re
 import sys
 import traceback

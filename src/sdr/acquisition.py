@@ -1,7 +1,8 @@
 from functools import lru_cache
 
 import numpy as np
-from scipy.stats import chi2
+from scipy import fft as scipy_fft
+from scipy.special import chdtri
 from src.sdr.frontend import FS, N_MS, unpack_vesper_iq
 
 F_L1 = 1575.42e6
@@ -20,6 +21,12 @@ BLIND_DOPPLER_STEP_HZ = 50.0
 # Pre-computed constant 1ms frequency & time grids
 _FREQ_K = np.fft.fftfreq(N_MS, d=1.0 / N_MS)
 _T_1MS = np.arange(N_MS, dtype=np.float64) / FS
+
+
+@lru_cache(maxsize=32)
+def _cfar_threshold(df: int, p: float) -> float:
+    """chi2.isf(p, df) == chdtri(df, p), cached for the hot acquisition paths."""
+    return float(chdtri(df, p))
 
 
 @lru_cache(maxsize=4)
@@ -209,6 +216,11 @@ def fast_signal_gate(seg: np.ndarray, codes_f: np.ndarray, gate_ms: int = 80, co
     """
     Stage 1 Fast Gate: Screens the first 80ms at 200 Hz steps to check if at least
     2 satellites show signal presence before committing to a full sweep.
+
+    Exact for the caller's `>= 2` decision: returns 2 as soon as two PRNs cross
+    the CFAR threshold.  PRNs are processed in small blocks so the correlation
+    working set stays in L2, and only the 5 distinct sub-kHz forward spectra are
+    computed (the 1 kHz component is a circular FFT-bin roll).
     """
     G = gate_ms // coh_ms
     if len(seg) < G * coh_ms * N_MS:
@@ -218,21 +230,48 @@ def fast_signal_gate(seg: np.ndarray, codes_f: np.ndarray, gate_ms: int = 80, co
     g_times_s = np.arange(G, dtype=np.float64) * (coh_ms * 1e-3)
     c_times_s = np.arange(coh_ms, dtype=np.float64) * 1e-3
     doppler_bins = np.arange(-4800, 5000, 200)
-    cfar_gate = float(chi2.isf(1e-3 / (N_MS * len(doppler_bins)), 2 * G) / (2 * G))
+    cfar_gate = _cfar_threshold(2 * G, 1e-3 / (N_MS * len(doppler_bins))) / (2 * G)
 
-    best_snr = np.zeros(len(codes_f), dtype=np.float64)
-    for doppler in doppler_bins:
-        p_c = np.exp(-2j * np.pi * doppler * c_times_s).astype(np.complex64)
-        p_g = np.exp(-2j * np.pi * doppler * g_times_s).astype(np.complex64)
-        p_k = np.exp(-2j * np.pi * doppler * _T_1MS).astype(np.complex64)
-        w_sum = np.tensordot(seg_3d, p_c, axes=([1], [0])) * (p_g[:, None] * p_k[None, :])
-        F = np.fft.fft(w_sum, axis=1)
-        corr = np.fft.ifft(F[None, :, :] * codes_f[:, None, :], axis=2)
-        power = np.sum(corr.real ** 2 + corr.imag ** 2, axis=1)
-        means = np.mean(power, axis=1)
-        peaks = np.max(power, axis=1)
-        snrs = np.divide(peaks, means, out=np.zeros_like(peaks), where=means > 0)
-        best_snr = np.maximum(best_snr, snrs)
+    # 1 kHz is exactly one FFT bin at 1024 pts / 1 ms, so only the sub-kHz
+    # residue f0 needs a fresh forward FFT; the k*1 kHz part is a bin roll.
+    f0_values = sorted({((int(d) + 500) % 1000) - 500 for d in doppler_bins})
+    base_fft = {}
+    for f0 in f0_values:
+        p_c = np.exp(-2j * np.pi * f0 * c_times_s).astype(np.complex64)
+        p_g = np.exp(-2j * np.pi * f0 * g_times_s).astype(np.complex64)
+        p_k = np.exp(-2j * np.pi * f0 * _T_1MS).astype(np.complex64)
+        w_sum = np.einsum('gcn,c->gn', seg_3d, p_c) * (p_g[:, None] * p_k[None, :])
+        base_fft[f0] = np.fft.fft(w_sum, axis=1)
+
+    n_prn = len(codes_f)
+    best_snr = np.zeros(n_prn, dtype=np.float64)
+    block = 4
+    n_pass = 0
+    for start in range(0, n_prn, block):
+        codes_blk = codes_f[start:start + block]
+        blk_best = np.zeros(len(codes_blk), dtype=np.float64)
+        prod = np.empty((len(codes_blk), G, N_MS), dtype=np.complex64)
+        tmp_re = np.empty((len(codes_blk), G, N_MS), dtype=np.float32)
+        tmp_im = np.empty((len(codes_blk), G, N_MS), dtype=np.float32)
+        for d in doppler_bins:
+            d_int = int(d)
+            f0 = ((d_int + 500) % 1000) - 500
+            k = (d_int - f0) // 1000
+            F = np.roll(base_fft[f0], -k, axis=1)
+            np.multiply(F[None, :, :], codes_blk[:, None, :], out=prod)
+            corr = scipy_fft.ifft(prod, axis=2, overwrite_x=True)
+            np.multiply(corr.real, corr.real, out=tmp_re)
+            np.multiply(corr.imag, corr.imag, out=tmp_im)
+            tmp_re += tmp_im
+            power = tmp_re.sum(axis=1)
+            means = np.mean(power, axis=1)
+            peaks = np.max(power, axis=1)
+            snrs = np.divide(peaks, means, out=np.zeros_like(peaks), where=means > 0)
+            blk_best = np.maximum(blk_best, snrs)
+        best_snr[start:start + len(codes_blk)] = blk_best
+        n_pass += int(np.sum(blk_best >= cfar_gate))
+        if n_pass >= 2:
+            return 2
 
     return int(np.sum(best_snr >= cfar_gate))
 
@@ -362,7 +401,7 @@ def acquire_constellation(
 
     def cfar_for(n_bins: int) -> float:
         if n_bins not in thr_cache:
-            thr_cache[n_bins] = float(chi2.isf(pfa / (N_MS * n_bins), 2 * G) / (2 * G))
+            thr_cache[n_bins] = _cfar_threshold(2 * G, pfa / (N_MS * n_bins)) / (2 * G)
         return thr_cache[n_bins]
 
     cfar_threshold = cfar_for(len(bins_per_prn[0]))
@@ -458,7 +497,7 @@ def acquire_ephemeris_aided(
         else:
             lags = np.arange(N_MS)
 
-        cfar_aided = float(chi2.isf(pfa / (len(lags) * n_bins), 2 * G) / (2 * G))
+        cfar_aided = _cfar_threshold(2 * G, pfa / (len(lags) * n_bins)) / (2 * G)
 
         snrs = np.zeros(len(doppler_bins), dtype=np.float64)
         best_lags = np.zeros(len(doppler_bins), dtype=np.int64)
