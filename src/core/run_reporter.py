@@ -310,4 +310,4 @@ class RunReporter:
             else:
                 logger.info(line)
 
-        logger.info(f"[Report] Saved to: {report_path}")
+        logger.info(f"[Report] Saved to: {os.path.normpath(report_path)}")
